@@ -27,6 +27,12 @@ export default async function Home() {
             </div>
             <div className="flex items-center space-x-4">
               <Link
+                href="/walkthrough"
+                className="rounded-md px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100"
+              >
+                Walkthrough
+              </Link>
+              <Link
                 href="/supervisors"
                 className="rounded-md px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100"
               >

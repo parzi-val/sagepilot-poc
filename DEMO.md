@@ -12,15 +12,57 @@ finally delivered.
 
 ---
 
-## 0. Prerequisites (should already be running)
+## 0. Prerequisites
 
-| Service | URL | Notes |
+You need four things running: Postgres + Temporal (Docker), the Temporal worker,
+the FastAPI backend, and the Next.js frontend.
+
+| Service | URL | Started by |
 |---|---|---|
-| Frontend | http://localhost:3000 | Next.js UI |
-| Backend API | http://localhost:8000 | FastAPI |
-| Temporal worker | — | `src/venv/Scripts/python -m app.worker` |
-| Postgres + Temporal | Docker | `docker-compose up -d` |
-| LLM gateway (omniroute) | http://localhost:20128/v1 | model = `anymodel` in `src/.env` |
+| Postgres + Temporal | ports 5432 / 7233 | `docker-compose up -d` |
+| Temporal worker | — | `python -m app.worker` |
+| Backend API | http://localhost:8000 | `uvicorn app.main:app --port 8000` |
+| Frontend | http://localhost:3000 | `npm run dev` |
+
+### Configure the LLM (bring your own)
+
+The agent needs an OpenAI-compatible chat endpoint. **Copy `.env.example` to
+`.env` (in `src/`) and fill in your own values** — any OpenAI-compatible API
+works (OpenAI, Groq, a local gateway, etc.):
+
+```bash
+LLM_BASE_URL=https://api.your-provider.com/v1
+LLM_API_KEY=your-api-key-here
+LLM_MODEL=your-model-name
+```
+
+You can also set an optional fallback provider (`FALLBACK_LLM_*`) that is used
+automatically if the primary call fails or times out.
+
+### Start everything
+
+```bash
+# 1. Infra (Postgres + Temporal)
+docker-compose up -d
+
+# 2. Backend — from src/, in its own terminal
+cd src
+python -m venv venv && source venv/Scripts/activate   # first time only (Python 3.11/3.12)
+pip install -r requirements.txt                        # first time only
+alembic upgrade head                                   # first time only (DB schema)
+python -m app.worker                                   # Temporal worker
+
+# 3. API — from src/, in another terminal (activate venv first)
+uvicorn app.main:app --port 8000
+
+# 4. Frontend — from web/, in another terminal
+cd web
+npm install        # first time only
+npm run dev
+```
+
+Then open **http://localhost:3000** (this walkthrough is also linked as
+**Walkthrough** in the top nav).
 
 > The run-detail page **auto-refreshes every 5 seconds**. Each agent step calls
 > the LLM, so after injecting an event give it **~10 seconds**, then watch the
@@ -49,7 +91,14 @@ the order. Only act when action adds value; otherwise sleep until the next event
   (`message_fulfillment_team`, `message_payments_team`, `message_logistics_team`,
   `message_customer`, `create_internal_note`)
 - **Terminal Events:** leave defaults selected (`delivered`, `cancelled`, `refunded`)
-- **Max Age (hours):** `72`
+- **Wake Strategy (optional):** a lightweight policy decides which events wake the
+  agent. To show it off, set:
+  - **Always wake on:** `payment_failed, delivered`
+  - **Never wake on:** `no_update_for_n_hours`
+
+  Events in "never wake" are recorded to the timeline but don't wake the agent —
+  the run stays asleep until its next scheduled wake-up.
+- **Max Age (hours):** `72` (a run also auto-completes if it exceeds this age)
 
 Click **Create Supervisor**.
 
@@ -134,6 +183,14 @@ customer about the delay.
 { "message": "My desk is late — what's going on? I need it for a new home office setup." }
 ```
 *Expect:* an empathetic `message_customer` response referencing the delay.
+
+### 3g. `no_update_for_n_hours` — wake policy demo (optional)
+```json
+{ "hours": 6 }
+```
+*Expect:* if you set this in the supervisor's **Never wake on** list, the event
+is recorded to the timeline with an internal note ("classified as low-priority
+by the wake policy") and the agent is **not** woken — no customer/team message.
 
 ---
 
