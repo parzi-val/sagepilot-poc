@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from temporalio import activity
@@ -89,7 +89,7 @@ async def complete_run(run_id: str, final_summary: str) -> None:
         run = await db.get(Run, run_id)
         if run:
             run.status = "completed"
-            run.completed_at = datetime.utcnow()
+            run.completed_at = datetime.now(timezone.utc)
             run.final_summary = final_summary
             await db.commit()
 
