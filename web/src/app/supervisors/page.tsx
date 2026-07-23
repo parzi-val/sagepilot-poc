@@ -102,14 +102,8 @@ export default async function SupervisorsPage() {
                   </div>
                 </div>
                 <div className="border-t bg-gray-50 px-6 py-3">
-                  <div className="flex justify-between text-sm">
+                  <div className="text-sm">
                     <span className="text-gray-500">Max age: {supervisor.max_age_hours}h</span>
-                    <Link
-                      href={`/supervisors/${supervisor.id}`}
-                      className="font-medium text-blue-600 hover:text-blue-500"
-                    >
-                      View details →
-                    </Link>
                   </div>
                 </div>
               </div>
