@@ -34,8 +34,8 @@ export default function NewSupervisorPage() {
     setError(null);
 
     try {
-      const supervisor = await createSupervisor(formData);
-      router.push(`/supervisors/${supervisor.id}`);
+      await createSupervisor(formData);
+      router.push('/supervisors');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create supervisor');
     } finally {
