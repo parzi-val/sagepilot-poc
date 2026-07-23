@@ -26,6 +26,8 @@ export default function NewSupervisorPage() {
     available_actions: DEFAULT_ACTIONS,
     terminal_events: DEFAULT_TERMINAL_EVENTS,
     max_age_hours: 72,
+    always_wake: '',
+    never_wake: '',
   });
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -33,8 +35,19 @@ export default function NewSupervisorPage() {
     setLoading(true);
     setError(null);
 
+    const parseList = (s: string) =>
+      s.split(',').map((x) => x.trim()).filter(Boolean);
+
     try {
-      await createSupervisor(formData);
+      const { always_wake, never_wake, ...rest } = formData;
+      await createSupervisor({
+        ...rest,
+        wake_strategy: {
+          type: 'rule_based',
+          always_wake: parseList(always_wake),
+          never_wake: parseList(never_wake),
+        },
+      });
       router.push('/supervisors');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create supervisor');
@@ -156,6 +169,42 @@ export default function NewSupervisorPage() {
                     {event}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700">Wake Strategy (optional)</label>
+              <p className="text-sm text-gray-500">
+                A lightweight policy decides which events wake the agent. Comma-separated event types.
+                Anything not listed wakes the agent by default.
+              </p>
+              <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="always_wake" className="block text-xs font-medium text-gray-600">
+                    Always wake on
+                  </label>
+                  <input
+                    type="text"
+                    id="always_wake"
+                    value={formData.always_wake}
+                    onChange={(e) => setFormData({ ...formData, always_wake: e.target.value })}
+                    className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm text-gray-900 focus:border-blue-500 focus:outline-none focus:ring-blue-500"
+                    placeholder="payment_failed, delivered"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="never_wake" className="block text-xs font-medium text-gray-600">
+                    Never wake on (stay asleep)
+                  </label>
+                  <input
+                    type="text"
+                    id="never_wake"
+                    value={formData.never_wake}
+                    onChange={(e) => setFormData({ ...formData, never_wake: e.target.value })}
+                    className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm text-gray-900 focus:border-blue-500 focus:outline-none focus:ring-blue-500"
+                    placeholder="no_update_for_n_hours"
+                  />
+                </div>
               </div>
             </div>
 
