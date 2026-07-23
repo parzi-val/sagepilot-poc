@@ -55,6 +55,7 @@ const EVENT_TYPES = [
   'delivered',
   'refund_requested',
   'customer_message_received',
+  'no_update_for_n_hours',
 ];
 
 export default function RunDetailPage({ params }: { params: Promise<{ id: string }> }) {
