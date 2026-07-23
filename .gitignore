@@ -52,3 +52,15 @@ tmp/
 
 # === Local reference / debug notes (not part of the deliverable) ===
 info/
+
+# === LaTeX build artifacts (keep .tex and .pdf) ===
+*.aux
+*.lof
+*.lot
+*.toc
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.bbl
+*.blg

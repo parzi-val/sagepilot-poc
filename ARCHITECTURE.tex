@@ -1,0 +1,229 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{underscore}   % allow literal _ in text / \texttt
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning}
+\usepackage[colorlinks=true, linkcolor=blue!55!black, urlcolor=blue!55!black]{hyperref}
+\usepackage{titlesec}
+
+\setlist{nosep, leftmargin=1.4em}
+\titlespacing*{\section}{0pt}{1.4ex}{0.8ex}
+\titlespacing*{\subsection}{0pt}{1.1ex}{0.5ex}
+
+\definecolor{codebg}{gray}{0.96}
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single, framesep=5pt, rulecolor=\color{gray!40},
+  breaklines=true, columns=fullflexible,
+  keepspaces=true, showstringspaces=false,
+  xleftmargin=4pt, xrightmargin=4pt, aboveskip=6pt, belowskip=6pt,
+}
+
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\vspace{-2.2em}\textbf{Order Supervisor — Architecture Note}}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-3.2em}
+
+\section*{Overview}
+Order Supervisor is a proof-of-concept for a long-running AI agent that oversees a
+single order from creation to completion. Each order gets exactly one long-running
+Temporal workflow. Events for that order (payment, shipment, customer messages,
+timers) arrive as Temporal \emph{signals}. The agent decides when to act, which
+tools to call, when to sleep, and when to wake again --- while a small policy decides
+whether an event is even worth waking the (expensive) agent for. When the order
+reaches a terminal state the workflow produces a final summary with learnings.
+
+The design goal is a small, reliable, believable end-to-end product rather than a
+production platform. The emphasis is on clean Temporal usage, durable long-running
+workflow modelling, signal handling, and agent orchestration.
+
+\section{Component Architecture}
+
+\begin{center}
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=3pt, align=center, minimum height=8mm,
+              inner sep=4pt, fill=blue!4},
+  infra/.style={box, fill=gray!8},
+  ext/.style={box, fill=orange!8},
+  arr/.style={-{Stealth[length=2mm]}, gray!70!black},
+  darr/.style={{Stealth[length=2mm]}-{Stealth[length=2mm]}, gray!70!black},
+]
+\node[box]   (ui)     {Next.js UI\\\scriptsize (web/, Tailwind)};
+\node[box, right=22mm of ui] (api) {FastAPI\\\scriptsize (src/app/api)};
+\node[infra, right=22mm of api] (temporal) {Temporal\\Server};
+\node[box, below=13mm of temporal] (worker) {Worker\\\scriptsize Workflow + Activities};
+\node[infra, below=13mm of api] (db) {PostgreSQL\\\scriptsize (SQLAlchemy)};
+\node[ext, below=13mm of worker] (llm) {LLM\\\scriptsize (primary + fallback)};
+
+\draw[darr] (ui)  -- (api) node[midway, above]{\scriptsize REST};
+\draw[arr]  (api) -- (temporal) node[midway, above]{\scriptsize start / signal};
+\draw[arr]  (api) -- (db) node[midway, right]{\scriptsize events, reads};
+\draw[darr] (temporal) -- (worker) node[midway, right]{\scriptsize poll};
+\draw[arr]  (worker) -- (db) node[midway, above]{\scriptsize persist};
+\draw[arr]  (worker) -- (llm) node[midway, right]{\scriptsize run\_agent};
+\end{tikzpicture}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{Next.js UI} --- configure supervisors, start runs, inspect the
+        timeline / activities / memory, inject events, add instructions, and
+        interrupt / resume / terminate a run.
+  \item \textbf{FastAPI} --- thin control plane. Persists the run and injected
+        events, and translates HTTP calls into Temporal \emph{start} and
+        \emph{signal} operations. It never runs agent logic itself.
+  \item \textbf{Temporal} --- durable orchestration. One
+        \code{OrderSupervisorWorkflow} per order; a single worker hosts the
+        workflow and all activities on the \code{order-supervisor} task queue.
+  \item \textbf{PostgreSQL} --- supervisors, runs, event timeline, activity log,
+        rolling memory, and final output.
+  \item \textbf{LLM} --- any OpenAI-compatible endpoint via LiteLLM, with an
+        automatic fallback provider chain.
+\end{itemize}
+
+\section{Temporal Workflow Design}
+
+\textbf{One workflow per order.} \code{POST /api/runs} writes a run row, then starts
+a workflow with id \code{order-supervisor-\{run\_id\}}, seeded with the order
+context, base instruction, available actions, terminal events, wake policy, and
+max age. The workflow stays alive until a workflow-owned completion rule fires.
+
+\textbf{Events as signals.} All external input is delivered as signals, kept
+deliberately lightweight --- they only mutate state and never call activities:
+\begin{itemize}
+  \item \code{handle_event} --- queue an incoming order event
+  \item \code{add_instructions} --- attach run-specific guidance (queued as an event)
+  \item \code{interrupt} / \code{resume} --- pause and continue processing
+  \item \code{terminate} --- request completion
+\end{itemize}
+Signal handlers append to an in-workflow queue and set a wake flag; the main loop
+drains and processes the queue. This keeps signal handling deterministic and fast,
+and lets events that arrive during agent execution buffer safely.
+
+\textbf{Determinism.} Workflow code is pure and deterministic: it makes decisions,
+schedules timers via \code{workflow.wait_condition}, and dispatches \emph{activities}
+for everything with side effects (LLM calls, database writes). Pydantic models cross
+the workflow/activity boundary, so both the client and worker are configured with
+Temporal's \code{pydantic_data_converter}.
+
+\textbf{Activities} (all I/O lives here): \code{run_agent} (LLM inference, pure),
+\code{execute_business_action} (tool $\rightarrow$ activity record), \code{persist_event},
+\code{update_run_state} (checkpoint), \code{generate_summary}, \code{complete_run}.
+
+\section{The Agent Loop}
+The three required inference triggers --- workflow start, incoming signal, and
+scheduled wake --- are unified into a single event-driven loop:
+
+\begin{lstlisting}
+seed a "workflow_started" event
+while not complete:
+    wait_for_wake()                      # sleep on a timer, wake on a signal
+    if max-age deadline passed: complete # workflow-owned rule
+    for event in queue:
+        if terminal(event): run agent (final action), then complete
+        if not wake_policy.should_wake(event):
+            record "stayed asleep"; continue        # <- the classifier gate
+        decision = run_agent(event)      # activity: prompt -> LLM -> AgentDecision
+        execute decision.actions         # tool calls -> activity records
+        memory_summary = decision.memory_update
+        sleep_until    = decision.sleep_until
+    checkpoint run state
+generate_summary(); complete_run()
+\end{lstlisting}
+
+\code{wait_for_wake} sleeps until the earliest of the agent's \code{sleep_until} and
+the max-age deadline, waking early if a signal arrives. A fired sleep timer enqueues
+a \code{timer_wake} event so the agent re-evaluates on schedule. The agent returns a
+structured \code{AgentDecision} (reasoning, actions, memory update, next wake time,
+optional completion recommendation).
+
+\section{Wake / Sleep Policy (the ``lightweight classifier'')}
+The main agent is an expensive LLM call, so it should not run for every trivial
+ping. Each external event is first checked by a cheap policy that answers one
+question: \emph{is this important enough to wake the agent now?} If not, the event
+is recorded to the timeline and the workflow stays asleep until its next scheduled
+wake-up. Internal triggers (start, timer, added instructions) and terminal events
+always wake.
+
+The policy is a small, pluggable abstraction (\code{WakeStrategy}). The shipped
+implementation is rule-based: \code{always_wake} / \code{never_wake} lists with a
+default, configured per supervisor. This satisfies the requirement with a simple,
+deterministic gate that runs inside the workflow.
+
+\subsection*{Future extension: an LLM as the gate}
+The same abstraction admits a \code{type: "llm"} strategy that swaps static rules for
+a \emph{small, fast} model (e.g.\ an 8B model --- we already wire one as the LLM
+fallback). Given the event and the current memory summary it returns
+\code{\{wake, reason\}}: an angry customer complaint wakes the agent immediately; a
+routine ``no update in 6h'' ping can wait for the next scheduled check. This is a
+cheap gate in front of the expensive agent --- exactly the classifier/agent split
+the design encourages. One constraint drops out of the Temporal model: an LLM call
+is non-deterministic I/O, so unlike the rule-based check it cannot run inside the
+workflow --- it becomes a tiny \code{classify_wake} \emph{activity} the workflow
+awaits before deciding to wake. A natural refinement is for the main agent to emit
+wake guidance (``escalate immediately if delayed again''), which the classifier
+then applies.
+
+\section{Memory, Timeline, and Tools}
+\textbf{Memory} is a compact rolling summary the agent rewrites after each event
+(cheap context compaction --- no vector store). \textbf{Timeline} is the event log;
+\textbf{activities} are the agent's actions. The five business actions
+(\code{message_fulfillment_team}, \code{message_payments_team},
+\code{message_logistics_team}, \code{message_customer}, \code{create_internal_note})
+are simulated --- each simply writes an activity record that the UI renders. No real
+external integrations, per scope.
+
+\section{Completion (workflow-owned)}
+The agent may \emph{recommend} completion, but it never ends the run. Completion is
+tied to explicit lifecycle rules: (1) a terminal order event arrives
+(e.g.\ \code{delivered}), (2) the run is manually terminated from the UI, or (3) the
+configured max workflow age is reached. On completion the agent produces a final
+summary --- key actions, learnings, and recommendations.
+
+\section{Persistence \& Data Model}
+Four tables: \code{supervisors} (reusable templates), \code{runs} (per-order state:
+status, memory, sleep/next-wake, workflow id, final summary), \code{events} (the
+timeline), and \code{activities} (the action log). Events and activities cascade
+from a run. External events are written once by the API on injection; the workflow
+only persists the events it generates internally (start, timer, instruction), which
+avoids duplicate timeline entries.
+
+\section{LLM Integration \& Resiliency}
+The \code{run_agent} activity builds a compact prompt (order context, base +
+run-specific instructions, memory, recent events, available actions) and requests a
+JSON decision. Robustness measures learned from building the POC:
+\begin{itemize}
+  \item \textbf{Fallback chain} --- if the primary provider errors or exceeds a
+        per-request timeout, the call fails over to configured fallback models in
+        order, keeping the whole chain inside the activity's timeout budget.
+  \item \textbf{Tolerant parsing} --- the JSON decision is extracted even when a
+        model wraps it in Markdown code fences.
+  \item \textbf{Non-fatal agent failures} --- if inference ultimately fails, the
+        workflow records the failure and moves on rather than terminating; one
+        transient LLM hiccup never bricks a long-running supervisor.
+  \item \textbf{Typed results} --- activities return Pydantic models via the
+        Temporal Pydantic data converter, so decisions are strongly typed on both
+        sides of the boundary.
+\end{itemize}
+
+\section{Scope \& Trade-offs}
+Intentionally excluded (per the brief): real commerce/messaging integrations, auth,
+multi-tenant hardening, advanced retrieval, and multiple cooperating agents. The
+memory model is a single rolling summary rather than a retrieval system; tools are
+simulated writes; and the wake policy defaults to rule-based. Each of these is a
+deliberate ``small and solid'' choice with an obvious, already-scaffolded upgrade
+path (LLM gate, richer memory, real tool adapters).
+
+\end{document}
