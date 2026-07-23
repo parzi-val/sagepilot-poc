@@ -72,14 +72,38 @@ class OrderSupervisorWorkflow:
                     decision = await workflow.execute_activity(
                         "run_agent",
                         args=[self.build_agent_input(input, event)],
-                        start_to_close_timeout=timedelta(seconds=60),
+                        start_to_close_timeout=timedelta(seconds=120),
                         retry_policy=RetryPolicy(maximum_attempts=3),
                         result_type=AgentDecision,
                     )
                     workflow.logger.info(f"[Workflow] Agent decision received: {decision.reasoning[:100]}...")
                 except Exception as e:
-                    workflow.logger.error(f"[Workflow] run_agent FAILED: {type(e).__name__}: {e}")
-                    raise
+                    # A transient agent/LLM failure must not brick the workflow.
+                    # Record the failure, persist the event, and move on so the
+                    # supervisor stays alive and re-evaluates on the next event.
+                    workflow.logger.error(
+                        f"[Workflow] run_agent failed for '{event.event_type}', skipping: {type(e).__name__}: {e}"
+                    )
+                    await workflow.execute_activity(
+                        "execute_business_action",
+                        args=[
+                            self.run_id,
+                            AgentAction(
+                                action_type="create_internal_note",
+                                content=(
+                                    f"Agent inference failed for event '{event.event_type}' and was skipped "
+                                    f"({type(e).__name__}). The order will be re-evaluated on the next event."
+                                ),
+                            ),
+                        ],
+                        start_to_close_timeout=timedelta(seconds=30),
+                    )
+                    await workflow.execute_activity(
+                        "persist_event",
+                        args=[self.run_id, event.model_dump()],
+                        start_to_close_timeout=timedelta(seconds=10),
+                    )
+                    continue
 
                 # Record completion recommendation if present
                 if decision.recommend_completion:
