@@ -9,6 +9,7 @@ from temporalio.common import RetryPolicy
 from app.schemas import (
     WorkflowInput, WorkflowOutput, AgentDecision, AgentAction, Event, EventSource
 )
+from app.wake_strategy import build_wake_strategy, WakeStrategy
 
 
 @workflow.defn
@@ -31,12 +32,25 @@ class OrderSupervisorWorkflow:
         # Wake state
         self.has_pending_events: bool = False
 
+        # Wake policy + lifecycle deadline (initialized in run())
+        self.wake_strategy: Optional[WakeStrategy] = None
+        self.max_age_deadline: Optional[datetime] = None
+
         # Run metadata
         self.run_id: Optional[str] = None
 
     @workflow.run
     async def run(self, input: WorkflowInput) -> WorkflowOutput:
         self.run_id = input.run_id
+
+        # Lightweight wake policy: decides whether an external event is important
+        # enough to wake the agent (otherwise the workflow stays asleep).
+        self.wake_strategy = build_wake_strategy(input.wake_strategy_config)
+
+        # Workflow-owned completion rule: complete once the run exceeds its
+        # configured maximum age.
+        if input.max_age_hours and input.max_age_hours > 0:
+            self.max_age_deadline = workflow.now() + timedelta(hours=input.max_age_hours)
 
         # Initialize with a startup event to begin processing
         self.event_queue.append(Event(
@@ -53,6 +67,26 @@ class OrderSupervisorWorkflow:
             # Wait for signal or timer
             await self.wait_for_wake()
 
+            # Workflow-owned completion: max age reached
+            if self.max_age_deadline and workflow.now() >= self.max_age_deadline:
+                workflow.logger.info("[Workflow] Max workflow age reached; completing run")
+                await workflow.execute_activity(
+                    "execute_business_action",
+                    args=[
+                        self.run_id,
+                        AgentAction(
+                            action_type="create_internal_note",
+                            content=(
+                                f"Run reached its configured maximum age "
+                                f"({input.max_age_hours}h) and was completed by the workflow."
+                            ),
+                        ),
+                    ],
+                    start_to_close_timeout=timedelta(seconds=30),
+                )
+                self.should_complete = True
+                break
+
             # Skip processing if interrupted
             if self.is_interrupted:
                 continue
@@ -61,6 +95,30 @@ class OrderSupervisorWorkflow:
             while self.event_queue and not self.is_interrupted:
                 event = self.event_queue.popleft()
                 is_terminal = self.is_terminal_event(event, input.terminal_events)
+
+                # Wake policy: a non-terminal external event that the policy deems
+                # unimportant is recorded but does not wake the agent — the run
+                # stays asleep until its next scheduled wake-up.
+                if not is_terminal and not self.should_wake_agent(event):
+                    workflow.logger.info(
+                        f"[Workflow] Event '{event.event_type}' did not meet the wake policy; staying asleep"
+                    )
+                    await workflow.execute_activity(
+                        "execute_business_action",
+                        args=[
+                            self.run_id,
+                            AgentAction(
+                                action_type="create_internal_note",
+                                content=(
+                                    f"Event '{event.event_type}' observed but classified as low-priority "
+                                    f"by the wake policy; the agent was not woken."
+                                ),
+                            ),
+                        ],
+                        start_to_close_timeout=timedelta(seconds=30),
+                    )
+                    await self.persist_event_if_internal(event)
+                    continue
 
                 # Run agent decision. We run the agent even on a terminal event so
                 # it can post a closing action (e.g. confirm delivery to the
@@ -214,22 +272,35 @@ class OrderSupervisorWorkflow:
         an agent call is skipped) makes this method return immediately with an
         empty queue on every iteration, spinning the workflow in a tight loop.
         """
-        if self.sleep_until:
-            sleep_duration = self.sleep_until - workflow.now()
-            if sleep_duration.total_seconds() > 0:
+        now = workflow.now()
+        # Wake at the earliest of the agent's scheduled sleep and the max-age
+        # deadline, so an otherwise-idle run still completes when it ages out.
+        targets = [t for t in (self.sleep_until, self.max_age_deadline) if t is not None]
+        wake_target = min(targets) if targets else None
+
+        if wake_target is not None:
+            remaining = (wake_target - now).total_seconds()
+            timed_out = False
+            if remaining > 0:
                 # Sleep until the deadline, but wake early if a signal arrives.
                 try:
                     await workflow.wait_condition(
                         lambda: self.has_pending_events,
-                        timeout=sleep_duration,
+                        timeout=timedelta(seconds=remaining),
                     )
                 except Exception:
-                    # Timer expired without a signal — fire the scheduled wake.
-                    self._queue_timer_wake()
+                    timed_out = True
             else:
-                # Deadline already in the past — fire the wake once, don't spin.
+                # Deadline already in the past.
+                timed_out = True
+
+            # If the timer fired for the max-age deadline, let the main loop
+            # complete the run; otherwise fire the scheduled agent wake.
+            if timed_out and not (self.max_age_deadline and workflow.now() >= self.max_age_deadline):
                 self._queue_timer_wake()
-            # The scheduled wake has been consumed; the agent sets the next one.
+
+            # The scheduled agent wake has been consumed; the agent sets the next
+            # one. (The max-age deadline is fixed and intentionally not cleared.)
             self.sleep_until = None
         else:
             # No scheduled wake — block until a signal arrives.
@@ -250,6 +321,18 @@ class OrderSupervisorWorkflow:
 
     def is_terminal_event(self, event: Event, terminal_events: list[str]) -> bool:
         return event.event_type in terminal_events
+
+    def should_wake_agent(self, event: Event) -> bool:
+        """Decide whether an event should wake the agent.
+
+        Internal triggers (workflow start, timer wakes, added instructions) always
+        wake the agent. External events are gated by the configured wake policy.
+        """
+        if event.source != EventSource.EXTERNAL:
+            return True
+        if self.wake_strategy is None:
+            return True
+        return self.wake_strategy.evaluate(event.event_type, event.payload)
 
     async def persist_event_if_internal(self, event: Event):
         """Persist workflow-generated events (workflow_started, timer_wake,
