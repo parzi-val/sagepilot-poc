@@ -125,11 +125,9 @@ export async function injectEvent(runId: string, event: { event_type: string; pa
 }
 
 export async function addInstructions(runId: string, instructions: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/runs/${runId}/instructions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(instructions),
-  });
+  // The backend expects `instructions` as a query parameter, not a JSON body.
+  const url = `${API_BASE}/api/runs/${runId}/instructions?instructions=${encodeURIComponent(instructions)}`;
+  const res = await fetch(url, { method: 'POST' });
   if (!res.ok) throw new Error('Failed to add instructions');
 }
 

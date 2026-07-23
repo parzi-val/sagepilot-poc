@@ -3,8 +3,48 @@
 import { use, useState, useEffect } from 'react';
 import Link from 'next/link';
 import { format } from 'date-fns';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import { getRun, injectEvent, addInstructions, interruptRun, resumeRun, terminateRun, type RunDetail } from '@/lib/api';
 import { ArrowLeft, Clock, CheckCircle, PauseCircle, AlertCircle, Activity, Send, FileText, StopCircle, Play } from 'lucide-react';
+
+// Tailwind-styled renderers so markdown (e.g. the final summary) reads nicely
+// without pulling in the typography plugin.
+const markdownComponents: Components = {
+  h1: ({ children }) => <h1 className="mt-4 mb-2 text-base font-bold text-gray-900 first:mt-0">{children}</h1>,
+  h2: ({ children }) => <h2 className="mt-4 mb-1.5 text-sm font-semibold text-gray-900 first:mt-0">{children}</h2>,
+  h3: ({ children }) => <h3 className="mt-3 mb-1 text-sm font-semibold text-gray-700 first:mt-0">{children}</h3>,
+  p: ({ children }) => <p className="mb-2 text-sm text-gray-700 leading-relaxed">{children}</p>,
+  ul: ({ children }) => <ul className="mb-2 ml-4 list-disc space-y-1 text-sm text-gray-700">{children}</ul>,
+  ol: ({ children }) => <ol className="mb-2 ml-4 list-decimal space-y-1 text-sm text-gray-700">{children}</ol>,
+  li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+  strong: ({ children }) => <strong className="font-semibold text-gray-900">{children}</strong>,
+  em: ({ children }) => <em className="italic">{children}</em>,
+  code: ({ children }) => <code className="rounded bg-gray-100 px-1 py-0.5 font-mono text-xs text-gray-800">{children}</code>,
+  a: ({ children, href }) => <a href={href} className="text-blue-600 hover:underline">{children}</a>,
+};
+
+// Turn a snake_case action/event name into a readable label.
+function humanize(name: string): string {
+  return name.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+// Render an event payload as readable key/value rows instead of raw JSON.
+function PayloadView({ data }: { data: Record<string, unknown> }) {
+  const entries = Object.entries(data);
+  if (entries.length === 0) return null;
+  return (
+    <dl className="mt-1 space-y-0.5">
+      {entries.map(([key, value]) => (
+        <div key={key} className="flex gap-2 text-xs">
+          <dt className="shrink-0 font-medium text-gray-500">{humanize(key)}:</dt>
+          <dd className="text-gray-700 break-words">
+            {typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 
 const EVENT_TYPES = [
   'order_created',
@@ -274,9 +314,9 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
                         </span>
                       </div>
                       {Object.keys(event.payload).length > 0 && (
-                        <pre className="mt-1 text-xs text-gray-600 bg-gray-50 rounded p-2 overflow-x-auto">
-                          {JSON.stringify(event.payload, null, 2)}
-                        </pre>
+                        <div className="mt-1 rounded bg-gray-50 px-2 py-1.5">
+                          <PayloadView data={event.payload} />
+                        </div>
                       )}
                     </div>
                   ))
@@ -296,15 +336,21 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
                   run.activities.map((activity) => (
                     <div key={activity.id} className="px-6 py-3">
                       <div className="flex items-center justify-between">
-                        <span className="text-sm font-medium text-gray-900">{activity.activity_type}</span>
+                        <span className="inline-flex items-center rounded bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">
+                          {humanize(activity.activity_type)}
+                        </span>
                         <span className="text-xs text-gray-500">
                           {format(new Date(activity.created_at), 'MMM d, HH:mm:ss')}
                         </span>
                       </div>
                       {activity.content && Object.keys(activity.content).length > 0 && (
-                        <pre className="mt-1 text-xs text-gray-600 bg-gray-50 rounded p-2 overflow-x-auto">
-                          {JSON.stringify(activity.content, null, 2)}
-                        </pre>
+                        typeof activity.content.message === 'string' ? (
+                          <p className="mt-1.5 text-sm text-gray-700 leading-relaxed">{activity.content.message}</p>
+                        ) : (
+                          <div className="mt-1 rounded bg-gray-50 px-2 py-1.5">
+                            <PayloadView data={activity.content} />
+                          </div>
+                        )
                       )}
                       {activity.reasoning && (
                         <p className="mt-1 text-xs text-gray-500 italic">{activity.reasoning}</p>
@@ -422,7 +468,7 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
                   <h2 className="text-lg font-medium text-blue-900">Final Summary</h2>
                 </div>
                 <div className="px-6 py-4">
-                  <p className="text-sm text-gray-600 whitespace-pre-wrap">{run.final_summary}</p>
+                  <ReactMarkdown components={markdownComponents}>{run.final_summary}</ReactMarkdown>
                 </div>
               </div>
             )}
