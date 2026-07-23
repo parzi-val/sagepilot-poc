@@ -25,6 +25,32 @@ async def get_llm_response(prompt: str, llm_config: dict) -> str:
     return response.choices[0].message.content
 
 
+def extract_json(text: str) -> str:
+    """Extract a JSON object from an LLM response.
+
+    Models often wrap JSON in Markdown code fences (```json ... ```) or add
+    surrounding prose even when asked for pure JSON, so we strip fences and
+    fall back to the outermost {...} span before parsing.
+    """
+    s = text.strip()
+
+    # Strip a leading ```json / ``` fence and its trailing ```
+    if s.startswith("```"):
+        s = s.split("\n", 1)[1] if "\n" in s else s[3:]
+        if s.rstrip().endswith("```"):
+            s = s.rstrip()[:-3]
+        s = s.strip()
+
+    # Fall back to the outermost JSON object span
+    if not s.startswith("{"):
+        start = s.find("{")
+        end = s.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            s = s[start:end + 1]
+
+    return s
+
+
 def build_prompt(input: dict) -> str:
     """Build the agent prompt with sandwich technique."""
     order_context = input.get("order_context", {})

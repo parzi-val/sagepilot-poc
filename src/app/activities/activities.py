@@ -8,7 +8,7 @@ from app.database import async_session
 from app.models import Run, Event, Activity as ActivityModel
 from app.schemas import AgentDecision, AgentAction, Event as EventSchema
 from app.config import get_settings
-from app.llm import get_llm_response, build_prompt
+from app.llm import get_llm_response, build_prompt, extract_json
 
 settings = get_settings()
 
@@ -28,7 +28,7 @@ async def run_agent(input: dict) -> AgentDecision:
         activity.logger.info(f"[run_agent] LLM response received, length: {len(response)}")
         activity.logger.info(f"[run_agent] Response preview: {response[:200]}...")
 
-        decision = AgentDecision.model_validate_json(response)
+        decision = AgentDecision.model_validate_json(extract_json(response))
         activity.logger.info(f"[run_agent] Decision parsed successfully: {decision.reasoning[:100]}...")
 
         return decision

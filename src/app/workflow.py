@@ -74,6 +74,7 @@ class OrderSupervisorWorkflow:
                         args=[self.build_agent_input(input, event)],
                         start_to_close_timeout=timedelta(seconds=60),
                         retry_policy=RetryPolicy(maximum_attempts=3),
+                        result_type=AgentDecision,
                     )
                     workflow.logger.info(f"[Workflow] Agent decision received: {decision.reasoning[:100]}...")
                 except Exception as e:
